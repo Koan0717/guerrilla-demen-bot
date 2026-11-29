@@ -99,6 +99,14 @@ Developer Portal → 同じアプリの **OAuth2**
 
 3. Deploy → 出てきたURLを開いて「Discordでログイン」。以後は GitHub に push するたびに自動で更新される
 
+### 5. Discord のアクティビティから開けるようにする（任意）
+チャンネルの 🚀（アクティビティ）ボタンから、Discord の中で出面表を開けるようになる。Developer Portal の同じアプリで:
+1. **Activities → Settings** で **Enable Activities** をオン
+2. **Activities → URL Mappings** の Root Mapping に `guerrilla-demen-bot-web.vercel.app`（`https://` なし）を入れて保存
+3. **OAuth2 → Redirects** に何か1つ登録されていればOK（Web版の `/callback` で足りる）
+
+アクティビティを有効にすると Discord が「起動」コマンドを自動で足す。BOTの `.env` に `GUILD_ID` を入れておくと、BOTのコマンド同期とぶつからない。
+
 ### 手元で試す
 ```bash
 pip install -r requirements.txt uvicorn

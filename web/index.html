@@ -121,8 +121,8 @@
   <div id="error" class="err" hidden></div>
 
   <section id="login" class="card login" hidden>
-    <p>サーバーのメンバーだけが使えます</p>
-    <a class="btn" href="/login">Discordでログイン</a>
+    <p id="loginText">サーバーのメンバーだけが使えます</p>
+    <a class="btn" id="loginBtn" href="/login">Discordでログイン</a>
   </section>
 
   <main id="app" hidden>
@@ -204,6 +204,9 @@ const yen = n => n.toLocaleString('ja-JP') + '円';
 const WD = '日月火水木金土';
 
 let ME = null, date = null, month = null, tab = 'board';
+// Discord のアクティビティとして開かれると、URL に frame_id などが付く
+const IN_ACTIVITY = new URLSearchParams(location.search).has('frame_id');
+let TOKEN = null;  // アクティビティではクッキーが使えないので、セッションをここに持つ
 
 const ERRORS = {
   notmember: 'このDiscordアカウントは対象サーバーのメンバーじゃないみたい',
@@ -211,7 +214,9 @@ const ERRORS = {
 };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { credentials: 'same-origin', ...opts });
+  const headers = { ...(opts.headers || {}) };
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  const res = await fetch(path, { credentials: 'same-origin', ...opts, headers });
   if (res.status === 401) { showLogin(); throw new Error('login'); }
   const data = await res.json().catch(() => ({}));
   if (res.status === 404 && !data.error && !data.detail)
@@ -226,7 +231,51 @@ function toast(msg) {
 }
 
 function showError(msg) { const e = $('#error'); e.textContent = msg; e.hidden = !msg; }
-function showLogin() { $('#login').hidden = false; $('#app').hidden = true; $('#me').hidden = true; }
+function showLogin() {
+  $('#login').hidden = false; $('#app').hidden = true; $('#me').hidden = true;
+  if (IN_ACTIVITY) {  // アクティビティでは /login へ移動できないので、開き直してもらう
+    $('#loginText').textContent = 'ログインが切れました';
+    $('#loginBtn').hidden = false; $('#loginBtn').textContent = '開き直す'; $('#loginBtn').href = '#';
+    $('#loginBtn').onclick = e => { e.preventDefault(); location.reload(); };
+  }
+}
+
+// ---------- アクティビティ（Discord の中で開いたとき）のログイン ----------
+function loadScript(src) {
+  return new Promise((ok, ng) => {
+    const s = document.createElement('script'); s.src = src; s.onload = ok;
+    s.onerror = () => ng(new Error('Discord SDK を読み込めませんでした')); document.head.appendChild(s);
+  });
+}
+async function activityLogin() {
+  $('#login').hidden = false; $('#loginBtn').hidden = true;
+  $('#loginText').textContent = 'Discordでログインしています…';
+  try {
+    const { client_id } = await api('/api/activity/config');
+    if (!client_id) throw new Error('サイトに DISCORD_CLIENT_ID が設定されていません');
+    await loadScript('/discord-sdk.js');
+    const sdk = new window.DiscordSDKLib.DiscordSDK(client_id);
+    await Promise.race([sdk.ready(), new Promise((_, ng) =>
+      setTimeout(() => ng(new Error('Discordから応答がありません（アクティビティとして開いてね）')), 15000))]);
+    const { code } = await sdk.commands.authorize({
+      client_id, response_type: 'code', state: '', prompt: 'none',
+      scope: ['identify', 'guilds', 'guilds.members.read'],
+    });
+    const r = await api('/api/activity/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+    });
+    TOKEN = r.session;
+    try { await sdk.commands.authenticate({ access_token: r.access_token }); } catch {}
+    $('#login').hidden = true;
+    return true;
+  } catch (err) {
+    $('#loginText').textContent = `ログインできませんでした: ${err.message || err}`;
+    $('#loginBtn').hidden = false; $('#loginBtn').textContent = 'もう一度試す';
+    $('#loginBtn').href = '#';
+    $('#loginBtn').onclick = e => { e.preventDefault(); location.reload(); };
+    return false;
+  }
+}
 
 function parseD(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
 function fmtD(d) { return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
@@ -282,6 +331,15 @@ async function loadSummary() {
   $('#slotBars').innerHTML = d.slots.map(s => `
     <div class="hbar"><span>${s.label}</span><div class="track"><i style="width:${s.count / smax * 100}%"></i></div><span class="c">${s.count}</span></div>`).join('');
   $('#csv').href = `/api/export.csv?month=${month}`;
+  $('#csv').onclick = IN_ACTIVITY ? async e => {  // アクティビティではリンクにクッキーが付かないので、取ってから保存
+    e.preventDefault();
+    try {
+      const res = await fetch(`/api/export.csv?month=${month}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      if (!res.ok) throw new Error();
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await res.blob());
+      a.download = `guerrilla_${month}.csv`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    } catch { toast('CSVを保存できませんでした。ブラウザ版から試してね'); }
+  } : null;
 }
 
 // ---------- 自分 ----------
@@ -420,6 +478,7 @@ setInterval(() => { if (tab === 'settings' && !$('#app').hidden && !document.hid
 (async () => {
   const q = new URLSearchParams(location.search);
   if (q.get('error')) { showError(ERRORS[q.get('error')] || 'エラーが起きました'); history.replaceState(null, '', '/'); }
+  if (IN_ACTIVITY && !(await activityLogin())) return;
   try { ME = await api('/api/me'); } catch (err) {
     if (err.message === 'login') return;
     // ログインはできているがサーバー側で失敗 → 原因を探せるよう設定タブだけ開く
@@ -428,7 +487,9 @@ setInterval(() => { if (tab === 'settings' && !$('#app').hidden && !document.hid
     return;
   }
   date = ME.today; month = ME.today.slice(0, 7);
-  $('#me').innerHTML = `${ME.user.avatar ? `<img src="${esc(ME.user.avatar)}" alt="">` : ''}<span>${esc(ME.user.name)}</span> <a href="/logout">ログアウト</a>`;
+  // アクティビティでは外部の画像が読めない & ログアウトは不要
+  $('#me').innerHTML = IN_ACTIVITY ? `<span>${esc(ME.user.name)}</span>` :
+    `${ME.user.avatar ? `<img src="${esc(ME.user.avatar)}" alt="">` : ''}<span>${esc(ME.user.name)}</span> <a href="/logout">ログアウト</a>`;
   $('#me').hidden = false; $('#login').hidden = true; $('#app').hidden = false;
   render();
 })();

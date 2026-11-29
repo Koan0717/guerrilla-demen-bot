@@ -109,7 +109,11 @@ def read_cookie(value: str | None):
 
 
 def current_user(request: Request):
-    user = read_cookie(request.cookies.get("session"))
+    token = request.cookies.get("session")
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):  # アクティビティ（クッキーが使えない）からはヘッダーで来る
+        token = auth[7:].strip()
+    user = read_cookie(token)
     if not user or "purpose" in user or "id" not in user:  # 接続コードをクッキーとして使わせない
         raise HTTPException(401, "ログインしてね")
     return user
@@ -134,6 +138,69 @@ def login():
     return res
 
 
+def session_from_token(http, access_token):
+    """Discord のアクセストークンから、ログイン情報（セッション）を作る。メンバーでなければ None"""
+    headers = {"Authorization": f"Bearer {access_token}"}
+    me = http.get(f"{DISCORD_API}/users/@me", headers=headers).json()
+    member = http.get(f"{DISCORD_API}/users/@me/guilds/{GUILD_ID}/member", headers=headers)
+    if member.status_code != 200:
+        return None
+    guilds = http.get(f"{DISCORD_API}/users/@me/guilds", headers=headers)
+    admin = False
+    if guilds.status_code == 200:
+        for g in guilds.json():
+            if str(g.get("id")) == str(GUILD_ID):
+                perms = int(g.get("permissions") or 0)
+                admin = bool(g.get("owner")) or bool(perms & (ADMINISTRATOR | MANAGE_GUILD))
+    m = member.json()
+    avatar = None
+    if me.get("avatar"):
+        avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=64"
+    return {
+        "id": str(me["id"]),
+        "name": m.get("nick") or me.get("global_name") or me.get("username"),
+        "avatar": avatar,
+        "admin": admin,
+        "exp": int(time.time()) + SESSION_DAYS * 86400,
+    }
+
+
+# ---------- Discord アクティビティ（Discord の中で開く） ----------
+# アクティビティは Discord の中の枠で動くので、ログイン画面への移動やクッキーが使えない。
+# 画面側で Embedded App SDK の authorize → ここで code をトークンに交換 → セッションを
+# 「Authorization: Bearer ...」で送ってもらう。
+@app.get("/api/activity/config")
+def activity_config():
+    return {"client_id": CLIENT_ID}
+
+
+class ActivityTokenBody(BaseModel):
+    code: str
+
+
+@app.post("/api/activity/token")
+def activity_token(body: ActivityTokenBody):
+    with httpx.Client(timeout=10) as http:
+        tok = http.post(
+            f"{DISCORD_API}/oauth2/token",
+            data={"grant_type": "authorization_code", "code": body.code},
+            auth=(CLIENT_ID, CLIENT_SECRET),
+        )
+        if tok.status_code != 200:
+            raise HTTPException(400, "Discordとの連携に失敗しました")
+        access_token = tok.json()["access_token"]
+        payload = session_from_token(http, access_token)
+    if payload is None:
+        raise HTTPException(403, "このDiscordアカウントは対象サーバーのメンバーじゃないみたい")
+    return {"session": make_cookie(payload), "access_token": access_token}
+
+
+@app.get("/discord-sdk.js")
+def discord_sdk():
+    return FileResponse(BASE / "web" / "discord-sdk.js", media_type="text/javascript",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
 @app.get("/callback")
 def callback(request: Request, code: str = "", state: str = "", error: str = ""):
     if error or not code:
@@ -153,32 +220,9 @@ def callback(request: Request, code: str = "", state: str = "", error: str = "")
         )
         if tok.status_code != 200:
             return RedirectResponse("/?error=token")
-        headers = {"Authorization": f"Bearer {tok.json()['access_token']}"}
-        me = http.get(f"{DISCORD_API}/users/@me", headers=headers).json()
-        member = http.get(f"{DISCORD_API}/users/@me/guilds/{GUILD_ID}/member", headers=headers)
-        guilds = http.get(f"{DISCORD_API}/users/@me/guilds", headers=headers)
-    admin = False
-    if guilds.status_code == 200:
-        for g in guilds.json():
-            if str(g.get("id")) == str(GUILD_ID):
-                perms = int(g.get("permissions") or 0)
-                admin = bool(g.get("owner")) or bool(perms & (ADMINISTRATOR | MANAGE_GUILD))
-
-    if member.status_code != 200:
+        payload = session_from_token(http, tok.json()["access_token"])
+    if payload is None:
         return RedirectResponse("/?error=notmember")
-    m = member.json()
-    name = m.get("nick") or me.get("global_name") or me.get("username")
-    avatar = None
-    if me.get("avatar"):
-        avatar = f"https://cdn.discordapp.com/avatars/{me['id']}/{me['avatar']}.png?size=64"
-
-    payload = {
-        "id": str(me["id"]),
-        "name": name,
-        "avatar": avatar,
-        "admin": admin,
-        "exp": int(time.time()) + SESSION_DAYS * 86400,
-    }
     res = RedirectResponse("/")
     res.set_cookie(
         "session", make_cookie(payload), max_age=SESSION_DAYS * 86400,

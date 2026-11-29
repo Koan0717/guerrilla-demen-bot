@@ -227,12 +227,17 @@ class DemenBot(discord.Client):
         self.panel_view = PanelView()
         self.add_view(self.panel_view)
         panel_refresh_loop.start()
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            self.tree.copy_global_to(guild=guild)
-            await self.tree.sync(guild=guild)
-        else:
-            await self.tree.sync()
+        try:
+            if GUILD_ID:
+                guild = discord.Object(id=int(GUILD_ID))
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+            else:
+                await self.tree.sync()
+        except discord.HTTPException as e:
+            # アクティビティを有効にすると Discord が「起動」コマンドを足すので、全体の上書きが
+            # 失敗することがある（50240）。BOT自体は止めずに続ける。.env に GUILD_ID を入れると回避できる
+            print(f"コマンドの同期に失敗（BOTはそのまま動きます）: {e}")
         auto_post_loop.start()
         heartbeat_loop.start()
 
